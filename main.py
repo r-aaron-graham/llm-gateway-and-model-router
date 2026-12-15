@@ -1,73 +1,64 @@
-"""
-Entry point for the LLM gateway service.  This file defines the FastAPI application
-and configures the provider registry and routing logic.
-
-Run the server with:
-
-    uvicorn main:app --reload
-"""
+"""FastAPI gateway for local and explicitly configured remote providers."""
 
 from __future__ import annotations
 
 import asyncio
 import os
-from typing import Optional, Dict
 
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from providers import get_provider, list_providers
+from providers.base import ProviderError, ProviderUnavailable
 
 
 class GenerateRequest(BaseModel):
-    """Schema for a text generation request."""
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1, max_length=16_000)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
 
-    prompt: str = Field(..., description="The prompt to send to the language model")
-    provider: Optional[str] = Field(
-        None,
-        description="Optional provider name.  If omitted, the default provider is used."
-    )
+    @field_validator("prompt", "provider")
+    @classmethod
+    def reject_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Must contain non-whitespace text")
+        return value
 
 
 class GenerateResponse(BaseModel):
-    """Schema for the generation response."""
-
     provider: str
     completion: str
 
 
 app = FastAPI(title="LLM Gateway", version="0.1.0")
 
-# Allow CORS for simple local experiments.  In production you should restrict this.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-
-@app.get("/providers", response_model=Dict[str, str])
-def providers() -> Dict[str, str]:
-    """Return a mapping of available providers to human‑readable names."""
+@app.get("/providers")
+def providers() -> dict[str, str]:
+    """List registered adapters, including ones that still need configuration."""
     return {name: provider.description for name, provider in list_providers().items()}
 
 
-@app.post("/generate", response_model=GenerateResponse)
+@app.post("/generate")
 async def generate(req: GenerateRequest) -> GenerateResponse:
-    """Generate text using the specified provider."""
-    provider_name = req.provider or os.environ.get("DEFAULT_PROVIDER", "local")
-    provider = get_provider(provider_name)
+    """Return a completion only after a successful provider call."""
+    name = req.provider or os.environ.get("DEFAULT_PROVIDER", "local")
+    provider = get_provider(name)
     if provider is None:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+        raise HTTPException(status_code=404, detail="Unknown provider")
 
     try:
-        completion = await provider.generate(req.prompt)
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=504, detail="Provider timed out")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Provider error: {exc}")
+        completion = await asyncio.wait_for(provider.generate(req.prompt), timeout=30)
+        if not isinstance(completion, str) or not completion.strip():
+            raise ProviderError()
+    except ProviderUnavailable:
+        raise HTTPException(status_code=503, detail="Provider is not configured") from None
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Provider timed out") from None
+    except ProviderError:
+        raise HTTPException(status_code=502, detail="Provider request failed") from None
+    except Exception:
+        # Never include an adapter exception or upstream response in the HTTP body.
+        raise HTTPException(status_code=500, detail="Internal provider error") from None
 
-    return GenerateResponse(provider=provider_name, completion=completion)
+    return GenerateResponse(provider=name, completion=completion)
