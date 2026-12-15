@@ -7,9 +7,16 @@ method, which takes a prompt and returns a completion.
 
 from __future__ import annotations
 
-import asyncio
 from abc import ABC, abstractmethod
 from typing import ClassVar
+
+
+class ProviderUnavailable(Exception):
+    """The requested adapter is missing required configuration."""
+
+
+class ProviderError(Exception):
+    """The adapter could not obtain a usable completion."""
 
 
 class BaseProvider(ABC):
